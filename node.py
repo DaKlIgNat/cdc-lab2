@@ -15,6 +15,36 @@ def covers(have, need):
     return all(have.get(node, 0) >= n for node, n in need.items())
 
 
+class Store:
+    """Only writes to a key advance that key's clock."""
+
+    def __init__(self, name):
+        self.name = name
+        self.last_write = Counter()
+        self.versions = {}
+
+    def write(self, key, value, context):
+        if not isinstance(context, dict) or any(
+            type(n) is not int or n < 0 for n in context.values()
+        ):
+            raise ValueError("invalid context")
+        # Only the client can say which concurrent versions this write replaces.
+        vc = context.copy()
+        vc[self.name] = max(self.last_write[key], vc.get(self.name, 0)) + 1
+        version = {"value": value, "vc": vc}
+        self.merge(key, version)
+        return version
+
+    def merge(self, key, incoming):
+        vc = incoming["vc"]
+        self.last_write[key] = max(self.last_write[key], vc.get(self.name, 0))
+        current = self.versions.get(key, [])
+        if any(covers(v["vc"], vc) for v in current):
+            return  # An equal or newer version already exists.
+        concurrent = [v for v in current if not covers(vc, v["vc"])]
+        self.versions[key] = concurrent + [incoming]
+
+
 def deliver(address, sender, outbox):
     """One outstanding request per directed link, with the same number on retries."""
     for seq in count(1):
@@ -46,6 +76,7 @@ class Node:
         self.log = []
         self.seen = Counter()
         self.pending = defaultdict(deque)
+        self.store = Store(name)
         for address in addresses:
             peer = address.split(":")[0]
             queue = self.outboxes[peer] = SimpleQueue()
@@ -94,12 +125,22 @@ class Node:
         if packet["kind"] == "chat":
             self.pending[sender].append(packet)
             self.release_ready()
+        elif packet["kind"] == "write":
+            self.store.merge(packet["key"], packet["version"])
         else:
             return 400, {"error": "unknown message type"}
         self.received[sender] = seq
         return 200, {}
 
     def handle(self, method, path, body):
+        if path.startswith("/kv/") and len(path) > 4:
+            key = path[4:]
+            if method == "GET":
+                return 200, {"versions": self.store.versions.get(key, [])}
+            if method == "PUT":
+                version = self.store.write(key, body["value"], body.get("context", {}))
+                self.broadcast({"kind": "write", "key": key, "version": version})
+                return 200, version
         if method == "GET":
             if path == "/health":
                 return 200, {"node": self.name}
