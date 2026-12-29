@@ -2,13 +2,17 @@
 import json
 import os
 import time
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from queue import SimpleQueue
 from threading import Lock, Thread
 from urllib.parse import unquote, urlsplit
+
+
+def covers(have, need):
+    return all(have.get(node, 0) >= n for node, n in need.items())
 
 
 def deliver(address, sender, outbox):
@@ -40,6 +44,8 @@ class Node:
         self.lamport = 0
         self.clock = Counter()
         self.log = []
+        self.seen = Counter()
+        self.pending = defaultdict(deque)
         for address in addresses:
             peer = address.split(":")[0]
             queue = self.outboxes[peer] = SimpleQueue()
@@ -54,15 +60,27 @@ class Node:
         self.clock[self.name] += 1
         message = {"from": self.name, "text": text, "lamport": self.lamport,
                    "vc": dict(self.clock)}
+        # Dependencies count log entries before this send, not all clock events.
+        self.broadcast({"kind": "chat", "message": message, "seen": dict(self.seen)})
         self.log.append(message)
-        self.broadcast({"kind": "chat", "message": message})
+        self.seen[self.name] += 1
+        self.release_ready()
 
-    def receive_chat(self, message):
-        self.lamport = max(self.lamport, message["lamport"]) + 1
-        for node, value in message["vc"].items():
-            self.clock[node] = max(self.clock[node], value)
-        self.clock[self.name] += 1
-        self.log.append(message)
+    def release_ready(self):
+        # Each sender is FIFO. A delivery can unblock the head of another queue.
+        while True:
+            for queue in self.pending.values():
+                if queue and covers(self.seen, queue[0]["seen"]):
+                    message = queue.popleft()["message"]
+                    self.lamport = max(self.lamport, message["lamport"]) + 1
+                    for node, value in message["vc"].items():
+                        self.clock[node] = max(self.clock[node], value)
+                    self.clock[self.name] += 1
+                    self.log.append(message)
+                    self.seen[message["from"]] += 1
+                    break
+            else:
+                return
 
     def receive(self, packet):
         sender, seq = packet["sender"], packet["seq"]
@@ -74,7 +92,8 @@ class Node:
             return 409, {"error": "out of order"}
 
         if packet["kind"] == "chat":
-            self.receive_chat(packet["message"])
+            self.pending[sender].append(packet)
+            self.release_ready()
         else:
             return 400, {"error": "unknown message type"}
         self.received[sender] = seq
