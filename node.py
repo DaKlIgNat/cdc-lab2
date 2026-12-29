@@ -38,6 +38,7 @@ class Node:
         self.outboxes = {}
         self.received = Counter()
         self.lamport = 0
+        self.clock = Counter()
         self.log = []
         for address in addresses:
             peer = address.split(":")[0]
@@ -50,12 +51,17 @@ class Node:
 
     def say(self, text):
         self.lamport += 1
-        message = {"from": self.name, "text": text, "lamport": self.lamport}
+        self.clock[self.name] += 1
+        message = {"from": self.name, "text": text, "lamport": self.lamport,
+                   "vc": dict(self.clock)}
         self.log.append(message)
         self.broadcast({"kind": "chat", "message": message})
 
     def receive_chat(self, message):
         self.lamport = max(self.lamport, message["lamport"]) + 1
+        for node, value in message["vc"].items():
+            self.clock[node] = max(self.clock[node], value)
+        self.clock[self.name] += 1
         self.log.append(message)
 
     def receive(self, packet):
