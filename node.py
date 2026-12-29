@@ -9,6 +9,7 @@ from itertools import count
 from queue import SimpleQueue
 from threading import Lock, Thread
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 
 def covers(have, need):
@@ -65,6 +66,20 @@ def deliver(address, sender, outbox):
             time.sleep(0.1)
 
 
+class Snapshot:
+    def __init__(self, balance, peers):
+        self.balance = balance
+        self.open_channels = set(peers)
+        self.in_flight = {peer: [] for peer in peers}
+
+    def result(self):
+        return {
+            "done": not self.open_channels,
+            "balance": self.balance,
+            "in_flight": {p: amounts.copy() for p, amounts in self.in_flight.items()},
+        }
+
+
 class Node:
     def __init__(self, name, addresses):
         self.name = name
@@ -77,6 +92,8 @@ class Node:
         self.seen = Counter()
         self.pending = defaultdict(deque)
         self.store = Store(name)
+        self.balance = 1000
+        self.snapshots = {}
         for address in addresses:
             peer = address.split(":")[0]
             queue = self.outboxes[peer] = SimpleQueue()
@@ -113,6 +130,21 @@ class Node:
             else:
                 return
 
+    def mark(self, sid, sender=None):
+        if sid not in self.snapshots:
+            # The node lock keeps the balance capture and marker enqueue atomic.
+            # Each marker follows all earlier transfers on the same FIFO link.
+            self.snapshots[sid] = Snapshot(self.balance, self.outboxes)
+            self.broadcast({"kind": "marker", "id": sid})
+        if sender is not None:
+            self.snapshots[sid].open_channels.discard(sender)
+
+    def credit(self, sender, amount):
+        self.balance += amount
+        for record in self.snapshots.values():
+            if sender in record.open_channels:
+                record.in_flight[sender].append(amount)
+
     def receive(self, packet):
         sender, seq = packet["sender"], packet["seq"]
         if sender not in self.outboxes or type(seq) is not int or seq <= 0:
@@ -127,6 +159,10 @@ class Node:
             self.release_ready()
         elif packet["kind"] == "write":
             self.store.merge(packet["key"], packet["version"])
+        elif packet["kind"] == "transfer":
+            self.credit(sender, packet["amount"])
+        elif packet["kind"] == "marker":
+            self.mark(packet["id"], sender)
         else:
             return 400, {"error": "unknown message type"}
         self.received[sender] = seq
@@ -146,12 +182,30 @@ class Node:
                 return 200, {"node": self.name}
             if path == "/log":
                 return 200, {"messages": self.log.copy()}
+            if path == "/balance":
+                return 200, {"balance": self.balance}
+            if path.startswith("/snapshot/"):
+                record = self.snapshots.get(path.removeprefix("/snapshot/"))
+                if record is None:
+                    return 404, {"error": "unknown snapshot"}
+                return 200, record.result()
         if method == "POST":
             if path == "/peer":
                 return self.receive(body)
             if path == "/say" and isinstance(body.get("text"), str):
                 self.say(body["text"])
                 return 200, {}
+            if path == "/transfer":
+                target, amount = body["to"], body["amount"]
+                if target not in self.outboxes or type(amount) is not int or amount <= 0:
+                    return 400, {"error": "invalid transfer"}
+                self.balance -= amount
+                self.outboxes[target].put({"kind": "transfer", "amount": amount})
+                return 200, {}
+            if path == "/snapshot":
+                sid = uuid4().hex
+                self.mark(sid)
+                return 200, {"id": sid}
         return 404, {"error": "unknown request"}
 
 
