@@ -1,6 +1,6 @@
 # Lab 2 · Logical clocks
 
-**Team** — Danil Mozhayev, Sayat Serikkali
+**Solo submission** — Danil Mozhayev
 
 ## Run the three replicas
 
